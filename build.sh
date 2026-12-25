@@ -8,7 +8,7 @@ APP=build/MenuHover.app
 rm -rf build && mkdir -p $APP/Contents/MacOS $APP/Contents/Resources
 cp Info.plist $APP/Contents/
 cp -R AppIcon.icns en.lproj sl.lproj $APP/Contents/Resources/
-swiftc -Osize -swift-version 5 -target arm64-apple-macosx27.0 main.swift BarController.swift -o $APP/Contents/MacOS/MenuHover
+swiftc -Osize -swift-version 5 -target arm64-apple-macosx27.0 main.swift BarController.swift IconHider.swift -o $APP/Contents/MacOS/MenuHover
 if [[ $1 == zip ]]; then
   DEV_ID=$(security find-identity -v -p codesigning | awk '/Developer ID Application/{print $2; exit}')
   if [[ -n $DEV_ID ]]; then

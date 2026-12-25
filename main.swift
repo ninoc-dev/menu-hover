@@ -58,14 +58,14 @@ enum HoverSetting {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    private let item = NSStatusBar.system.statusItem(withLength: BarController.iconLength)
+    private let item = NSStatusBar.system.statusItem(withLength: 24)
     private let queue = DispatchQueue(label: "local.menuhover.setting")
     private let prefs = UserDefaults.standard
     private var hasAccess = true
     private var checkedAccess = false
     private var showingAccessAlert = false
     private var launchWork: DispatchWorkItem?
-    private lazy var bar = BarController(item: item)
+    private lazy var bar = BarController()
 
     private var wantsHidden: Bool {
         get { prefs.object(forKey: "hidden") as? Bool ?? true }
@@ -91,8 +91,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        bar.onChange = { [weak self] in self?.updateIcon() }
-
         // Start just left of the battery; after that macOS remembers where the user drags it (⌘-drag).
         let positionKey = "NSStatusItem Preferred Position MenuHover"
         if prefs.object(forKey: positionKey) == nil { prefs.set(180, forKey: positionKey) }
@@ -102,7 +100,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
         updateIcon()
 
-        // The icon needs a moment to get its place before its position can be measured.
+        // Gives the menu bar a moment to settle at login.
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.launchWork = nil
@@ -162,20 +160,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             : wantsHidden ? "menubar.arrow.up.rectangle" : "menubar.rectangle"
         let text = !hasAccess ? tr("MenuHover needs permission")
             : wantsHidden ? tr("Hiding is on (click: turn off, right-click: settings)") : tr("Hiding is off (click: turn on, right-click: settings)")
-        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: text)
-        item.button?.image = bar.isCollapsed ? image.map { leading($0, in: item.length) } : image
+        item.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: text)
         item.button?.toolTip = text
-    }
-
-    /// Keeps the symbol at the left end of the widened item, so it fades in place instead of sliding to the middle.
-    private func leading(_ symbol: NSImage, in width: CGFloat) -> NSImage {
-        let size = symbol.size
-        let image = NSImage(size: NSSize(width: width, height: size.height), flipped: false) { _ in
-            symbol.draw(in: NSRect(x: (BarController.iconLength - size.width) / 2, y: 0, width: size.width, height: size.height))
-            return true
-        }
-        image.isTemplate = true
-        return image
     }
 
     private func showMenu() {

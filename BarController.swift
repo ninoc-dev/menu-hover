@@ -18,8 +18,7 @@ struct BarConfig: Equatable {
 
 /// Decides when the menus (left) and the status icons (right) are visible.
 ///
-/// Icons: macOS drops icons that don't fit beside the notch. Making our own icon wider than all that
-/// space drops everything up to and including it, and each icon fades in place.
+/// Icons: IconHider changes visibility on all displays together.
 ///
 /// Pointer: invisible strips over the menu bar report the pointer arriving. A strip then lets events
 /// through, or keeps blocking them if the menus must not notice the pointer. A blocking strip steps
@@ -27,15 +26,11 @@ struct BarConfig: Equatable {
 /// aside until whatever the click opened is closed. Mouse movement is observed only while a strip
 /// lets events through, so nothing runs while the pointer is elsewhere.
 final class BarController: NSObject {
-    static let iconLength: CGFloat = 24
-
-    /// Our icon was collapsed or expanded and needs a matching image.
-    var onChange: () -> Void = {}
-
     /// nil turns everything off.
     var config: BarConfig? {
         didSet {
             guard config != oldValue else { return }
+            cancelPendingMove()
             screenChangeWork?.cancel()
             screenChangeWork = nil
             endEngagement()
@@ -44,24 +39,21 @@ final class BarController: NSObject {
         }
     }
 
-    private(set) var isCollapsed = false
-    private let item: NSStatusItem
+    private let hider = IconHider()
     private var strips: [Strip] = []
     private var side: Side?
+    private var pendingMove: DispatchWorkItem?
     /// The side whose icon or menu is in use after a click. Everything stays visible and untouched meanwhile.
     private var engaged: Side?
     private var windowsBeforeClick: Set<Int> = []
     private var pendingCheck: DispatchWorkItem?
-    private var collapseRetry: DispatchWorkItem?
-    private var collapseRetries = 0
     private var screenChangeWork: DispatchWorkItem?
     private var tap: CFMachPort?
     private var tapWanted = false
     private var monitor: Any?
     private var monitorMask: NSEvent.EventTypeMask = []
 
-    init(item: NSStatusItem) {
-        self.item = item
+    override init() {
         super.init()
         NotificationCenter.default.addObserver(self, selector: #selector(screensChanged),
             name: NSApplication.didChangeScreenParametersNotification, object: nil)
@@ -76,7 +68,7 @@ final class BarController: NSObject {
             removeStrips()
             setMonitor([])
             setTapEnabled(false)
-            setCollapsed(false)
+            hider.reset()
             return
         }
         let guarding = config.needsAccessibility && AXIsProcessTrusted() && ensureTap()
@@ -89,11 +81,11 @@ final class BarController: NSObject {
         updateStrips(needed)
 
         switch config.icons {
-        case .shown: setCollapsed(false)
-        case .hidden: setCollapsed(true)
+        case .shown: hider.reset()
+        case .hidden: hider.setHidden(true)
         case .hover:
-            func shows(_ s: Side?) -> Bool { s == .right || (config.linked && s == .left) }
-            setCollapsed(!(shows(side) || shows(engaged)))
+            func shows(_ side: Side?) -> Bool { side == .right || (config.linked && side == .left) }
+            hider.setHidden(!(shows(side) || shows(engaged)))
         }
 
         for strip in strips where strip.ignoresMouseEvents != passes(strip.side) {
@@ -106,14 +98,31 @@ final class BarController: NSObject {
     }
 
     fileprivate func pointerChanged() {
-        let now = sideUnderPointer()
-        guard now != side else { return }
-        side = now
-        refresh()
-        if engaged != nil { checkEngagement(after: 0.1) }
+        guard sideUnderPointer() != side else {
+            cancelPendingMove()
+            return
+        }
+        guard pendingMove == nil else { return }
+        // The pointer may only be passing through, for example on its way to a screen above.
+        let move = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingMove = nil
+            self.side = self.sideUnderPointer()
+            self.refresh()
+            if self.engaged != nil { self.checkEngagement(after: 0.1) }
+        }
+        pendingMove = move
+        // A brief trip off the bar and back should count as one hover.
+        DispatchQueue.main.asyncAfter(deadline: .now() + (side == nil ? 0.035 : 0.26), execute: move)
+    }
+
+    private func cancelPendingMove() {
+        pendingMove?.cancel()
+        pendingMove = nil
     }
 
     private func buttonDown() {
+        cancelPendingMove()
         side = sideUnderPointer()
         if let side {
             if engaged == nil { windowsBeforeClick = Set(windowsBelowBar()) }
@@ -158,7 +167,7 @@ final class BarController: NSObject {
     private func windowsBelowBar() -> [Int] {
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[CFString: Any]],
               let origin = NSScreen.screens.first?.frame.maxY else { return [] }
-        let bars = NSScreen.screens.map { Self.bar(of: $0) }
+        let bars = NSScreen.screens.map(\.menuBar)
         return list.compactMap { window in
             guard let id = window[kCGWindowNumber] as? Int, let layer = window[kCGWindowLayer] as? Int,
                   let bounds = window[kCGWindowBounds] as? NSDictionary, let rect = CGRect(dictionaryRepresentation: bounds),
@@ -224,11 +233,6 @@ final class BarController: NSObject {
 
     // MARK: Geometry
 
-    private static func bar(of screen: NSScreen) -> NSRect {
-        let height = max(screen.safeAreaInsets.top, NSStatusBar.system.thickness) + 1
-        return NSRect(x: screen.frame.minX, y: screen.frame.maxY - height, width: screen.frame.width, height: height)
-    }
-
     private static func split(of screen: NSScreen) -> CGFloat {
         screen.auxiliaryTopRightArea?.minX ?? screen.frame.midX
     }
@@ -236,56 +240,13 @@ final class BarController: NSObject {
     private func sideUnderPointer() -> Side? {
         let p = NSEvent.mouseLocation
         for screen in NSScreen.screens {
-            let bar = Self.bar(of: screen)
+            let bar = screen.menuBar
             // The top edge counts as inside, the bottom edge is already outside the strip.
             if p.x >= bar.minX, p.x < bar.maxX, p.y > bar.minY, p.y <= bar.maxY {
                 return p.x < Self.split(of: screen) ? .left : .right
             }
         }
         return nil
-    }
-
-    // MARK: Icons
-
-    private func setCollapsed(_ collapse: Bool) {
-        collapseRetry?.cancel()
-        collapseRetry = nil
-        guard collapse != isCollapsed else {
-            if !collapse { collapseRetries = 0 }
-            return
-        }
-        if collapse {
-            guard let area = NSScreen.screens.lazy.compactMap(\.auxiliaryTopRightArea).first else { return }
-            guard let window = item.button?.window, let screen = window.screen else {
-                retryCollapse()
-                return
-            }
-            let rightOfItem = screen.frame.maxX - window.frame.maxX
-            guard rightOfItem >= -1, rightOfItem < area.width else {
-                retryCollapse()
-                return
-            }
-            collapseRetries = 0
-            let width = max(area.width - rightOfItem + 120, Self.iconLength + 120)
-            isCollapsed = true
-            item.length = width
-        } else {
-            collapseRetries = 0
-            isCollapsed = false
-            item.length = Self.iconLength
-        }
-        onChange()
-    }
-
-    private func retryCollapse() {
-        guard collapseRetries < 4 else { return }
-        collapseRetries += 1
-        let work = DispatchWorkItem { [weak self] in
-            self?.collapseRetry = nil
-            self?.refresh()
-        }
-        collapseRetry = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
     }
 
     // MARK: Strips
@@ -295,7 +256,7 @@ final class BarController: NSObject {
         if strips.count == screens.count * sides.count, Set(strips.map(\.side)) == sides { return }
         removeStrips()
         for screen in screens {
-            let bar = Self.bar(of: screen), split = Self.split(of: screen)
+            let bar = screen.menuBar, split = Self.split(of: screen)
             for side in sides {
                 let frame = side == .left
                     ? NSRect(x: bar.minX, y: bar.minY, width: split - bar.minX, height: bar.height)
@@ -314,12 +275,12 @@ final class BarController: NSObject {
 
     @objc private func screensChanged() {
         guard config != nil else { return }
+        cancelPendingMove()
         screenChangeWork?.cancel()
         endEngagement()
         removeStrips()
         setMonitor([])
         setTapEnabled(false)
-        setCollapsed(false)
         // Give the menu bar a moment to lay itself out on the new screen.
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
@@ -368,4 +329,11 @@ private final class StripView: NSView {
 
     override func mouseEntered(with event: NSEvent) { controller?.pointerChanged() }
     override func mouseExited(with event: NSEvent) { controller?.pointerChanged() }
+}
+
+private extension NSScreen {
+    var menuBar: NSRect {
+        let height = max(safeAreaInsets.top + 1, frame.maxY - visibleFrame.maxY, NSStatusBar.system.thickness + 1)
+        return NSRect(x: frame.minX, y: frame.maxY - height, width: frame.width, height: height)
+    }
 }
