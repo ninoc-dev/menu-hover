@@ -36,6 +36,8 @@ final class BarController: NSObject {
     var config: BarConfig? {
         didSet {
             guard config != oldValue else { return }
+            screenChangeWork?.cancel()
+            screenChangeWork = nil
             endEngagement()
             side = sideUnderPointer()
             refresh()
@@ -50,7 +52,11 @@ final class BarController: NSObject {
     private var engaged: Side?
     private var windowsBeforeClick: Set<Int> = []
     private var pendingCheck: DispatchWorkItem?
+    private var collapseRetry: DispatchWorkItem?
+    private var collapseRetries = 0
+    private var screenChangeWork: DispatchWorkItem?
     private var tap: CFMachPort?
+    private var tapWanted = false
     private var monitor: Any?
     private var monitorMask: NSEvent.EventTypeMask = []
 
@@ -73,7 +79,7 @@ final class BarController: NSObject {
             setCollapsed(false)
             return
         }
-        let guarding = config.needsAccessibility && AXIsProcessTrusted()
+        let guarding = config.needsAccessibility && AXIsProcessTrusted() && ensureTap()
         func blocks(_ s: Side) -> Bool { guarding && (s == .right || config.menus == .hidden) }
         func passes(_ s: Side) -> Bool { engaged != nil || !blocks(s) && (side == s || (config.linked && side != nil)) }
 
@@ -175,24 +181,32 @@ final class BarController: NSObject {
         }
     }
 
+    private func ensureTap() -> Bool {
+        if tap != nil { return true }
+        let mask = CGEventMask(1 << CGEventType.leftMouseDown.rawValue | 1 << CGEventType.rightMouseDown.rawValue)
+        tap = CGEvent.tapCreate(tap: .cghidEventTap, place: .headInsertEventTap, options: .defaultTap, eventsOfInterest: mask,
+            callback: { _, type, event, context in
+                let controller = Unmanaged<BarController>.fromOpaque(context!).takeUnretainedValue()
+                if type == .leftMouseDown || type == .rightMouseDown {
+                    controller.stepAside()
+                } else if type == .tapDisabledByTimeout, controller.tapWanted, let tap = controller.tap {
+                    CGEvent.tapEnable(tap: tap, enable: true)
+                }
+                return Unmanaged.passUnretained(event)
+            }, userInfo: Unmanaged.passUnretained(self).toOpaque())
+        guard let tap else {
+            log.error("event tap unavailable; skipping menu bar guard")
+            return false
+        }
+        CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, tap, 0), .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: false)
+        return true
+    }
+
     /// Sees a button go down before any window does, only while the pointer is over a blocking strip.
     private func setTapEnabled(_ enabled: Bool) {
-        if enabled, tap == nil {
-            let mask = CGEventMask(1 << CGEventType.leftMouseDown.rawValue | 1 << CGEventType.rightMouseDown.rawValue)
-            tap = CGEvent.tapCreate(tap: .cghidEventTap, place: .headInsertEventTap, options: .defaultTap, eventsOfInterest: mask,
-                callback: { _, type, event, context in
-                    let controller = Unmanaged<BarController>.fromOpaque(context!).takeUnretainedValue()
-                    if type == .leftMouseDown || type == .rightMouseDown {
-                        controller.stepAside()
-                    } else if let tap = controller.tap {
-                        CGEvent.tapEnable(tap: tap, enable: true)
-                    }
-                    return Unmanaged.passUnretained(event)
-                }, userInfo: Unmanaged.passUnretained(self).toOpaque())
-            if let tap {
-                CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, tap, 0), .commonModes)
-            }
-        }
+        tapWanted = enabled
+        if enabled, !ensureTap() { return }
         if let tap, CGEvent.tapIsEnabled(tap: tap) != enabled { CGEvent.tapEnable(tap: tap, enable: enabled) }
     }
 
@@ -234,19 +248,44 @@ final class BarController: NSObject {
     // MARK: Icons
 
     private func setCollapsed(_ collapse: Bool) {
-        guard collapse != isCollapsed else { return }
+        collapseRetry?.cancel()
+        collapseRetry = nil
+        guard collapse != isCollapsed else {
+            if !collapse { collapseRetries = 0 }
+            return
+        }
         if collapse {
-            guard let area = NSScreen.screens.lazy.compactMap(\.auxiliaryTopRightArea).first,
-                  let window = item.button?.window, let screen = window.screen else { return }
-            let width = area.width - (screen.frame.maxX - window.frame.maxX) + 120
-            guard width > 180 else { return }
+            guard let area = NSScreen.screens.lazy.compactMap(\.auxiliaryTopRightArea).first else { return }
+            guard let window = item.button?.window, let screen = window.screen else {
+                retryCollapse()
+                return
+            }
+            let rightOfItem = screen.frame.maxX - window.frame.maxX
+            guard rightOfItem >= -1, rightOfItem < area.width else {
+                retryCollapse()
+                return
+            }
+            collapseRetries = 0
+            let width = max(area.width - rightOfItem + 120, Self.iconLength + 120)
             isCollapsed = true
             item.length = width
         } else {
+            collapseRetries = 0
             isCollapsed = false
             item.length = Self.iconLength
         }
         onChange()
+    }
+
+    private func retryCollapse() {
+        guard collapseRetries < 4 else { return }
+        collapseRetries += 1
+        let work = DispatchWorkItem { [weak self] in
+            self?.collapseRetry = nil
+            self?.refresh()
+        }
+        collapseRetry = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
     }
 
     // MARK: Strips
@@ -275,16 +314,21 @@ final class BarController: NSObject {
 
     @objc private func screensChanged() {
         guard config != nil else { return }
+        screenChangeWork?.cancel()
         endEngagement()
         removeStrips()
         setMonitor([])
         setTapEnabled(false)
         setCollapsed(false)
         // Give the menu bar a moment to lay itself out on the new screen.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.screenChangeWork = nil
             self.side = self.sideUnderPointer()
             self.refresh()
         }
+        screenChangeWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: work)
     }
 
     @objc private func accessibilityChanged() {

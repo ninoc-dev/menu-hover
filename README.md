@@ -40,15 +40,13 @@ No timer runs in the background. The app follows the mouse only while the pointe
 
 ## Install
 
-**The app is not signed with an Apple developer certificate, and Apple has not checked it.** macOS therefore blocks it the first time you open it. If you'd rather not trust a download, build it yourself.
+The release download is signed with an Apple Developer ID certificate and notarized by Apple. If you'd rather not trust a prebuilt binary, you can build it yourself.
 
 ### Download
 
-1. Download [MenuHover.zip](https://github.com/ninoc-dev/menu-hover/releases/latest/download/MenuHover.zip), unzip it and move MenuHover to `/Applications`.
-2. Open it. macOS says it can't check the app. Close that message.
-3. Go to System Settings > Privacy & Security, scroll down and click **Open Anyway**.
-
-After an update, macOS asks for the permissions below again, because the app has no certificate to recognize it by.
+1. Download [MenuHover.zip](https://github.com/ninoc-dev/menu-hover/releases/latest/download/MenuHover.zip) and unzip it.
+2. Move `MenuHover.app` to `/Applications` (don't run it directly from Downloads).
+3. Open MenuHover from `/Applications` and grant **Full Disk Access** when prompted, then choose **Quit & Reopen**.
 
 ### Build it yourself
 

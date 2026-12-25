@@ -36,15 +36,23 @@ enum HoverSetting {
     }
 
     private static func run(_ args: [String]) -> (ok: Bool, output: String) {
-        let process = Process(), pipe = Pipe()
+        let process = Process(), outPipe = Pipe(), errPipe = Pipe()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/defaults")
         process.arguments = ["-container", domain] + args
-        process.standardOutput = pipe
-        process.standardError = FileHandle.nullDevice
-        do { try process.run() } catch { return (false, "") }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.standardOutput = outPipe
+        process.standardError = errPipe
+        do { try process.run() } catch {
+            log.error("defaults launch failed: \(error.localizedDescription, privacy: .public)")
+            return (false, "")
+        }
+        let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         let output = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        if process.terminationStatus != 0, args.first != "read" {
+            let err = String(decoding: errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            log.error("defaults \(args.joined(separator: " "), privacy: .public) failed (\(process.terminationStatus)): \(err, privacy: .public)")
+        }
         return (process.terminationStatus == 0, output)
     }
 }
@@ -54,6 +62,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let queue = DispatchQueue(label: "local.menuhover.setting")
     private let prefs = UserDefaults.standard
     private var hasAccess = true
+    private var checkedAccess = false
+    private var showingAccessAlert = false
+    private var launchWork: DispatchWorkItem?
     private lazy var bar = BarController(item: item)
 
     private var wantsHidden: Bool {
@@ -75,6 +86,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if Bundle.main.bundlePath.contains("/AppTranslocation/") {
+            explainTranslocation()
+            return
+        }
+
         bar.onChange = { [weak self] in self?.updateIcon() }
 
         // Start just left of the battery; after that macOS remembers where the user drags it (⌘-drag).
@@ -84,14 +100,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         item.button?.target = self
         item.button?.action = #selector(clicked)
         item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        updateIcon()
 
-        // Only on first launch, so that turning it off later sticks.
-        if !prefs.bool(forKey: "didSetUpLogin") {
-            setLogin(true)
-            prefs.set(true, forKey: "didSetUpLogin")
-        }
         // The icon needs a moment to get its place before its position can be measured.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.apply(self.wantsHidden) }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.launchWork = nil
+            self.apply(self.wantsHidden)
+        }
+        launchWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: work)
     }
 
     /// Opening the app again reaches the menu even when the icons are always hidden.
@@ -110,18 +128,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func toggle() {
-        apply(hasAccess ? !wantsHidden : wantsHidden)
+        apply(checkedAccess && hasAccess ? !wantsHidden : wantsHidden)
     }
 
     private func apply(_ hidden: Bool) {
+        launchWork?.cancel()
+        launchWork = nil
         updateIcon()
         let config = self.config
         queue.async {
             let ok = HoverSetting.hasAccess() && HoverSetting.write(hidden && config.menus != .shown)
             log.notice("apply hidden=\(hidden) ok=\(ok)")
             DispatchQueue.main.async {
+                self.checkedAccess = true
                 self.hasAccess = ok
-                if ok { self.wantsHidden = hidden }
+                if ok {
+                    self.wantsHidden = hidden
+                    // Only on first working launch, so that turning it off later sticks.
+                    if !self.prefs.bool(forKey: "didSetUpLogin") {
+                        self.setLogin(true)
+                        self.prefs.set(true, forKey: "didSetUpLogin")
+                    }
+                }
                 self.updateIcon()
                 self.bar.config = ok && hidden ? config : nil
                 if !ok { self.explainAccess() }
@@ -252,24 +280,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func explainHiddenIcons() {
+    private func present(_ alert: NSAlert) -> NSApplication.ModalResponse {
+        alert.window.level = .floating
         NSApp.activate()
+        return alert.runModal()
+    }
+
+    private func explainTranslocation() {
+        let alert = NSAlert()
+        alert.messageText = tr("Move MenuHover to Applications")
+        alert.informativeText = tr("MenuHover was opened from Downloads or a temporary folder. Move it to the Applications folder and open it from there so macOS permissions and Open at Login work properly.")
+        alert.addButton(withTitle: tr("Open Applications Folder"))
+        alert.addButton(withTitle: tr("Quit"))
+        if present(alert) == .alertFirstButtonReturn {
+            NSWorkspace.shared.open(URL(fileURLWithPath: "/Applications"))
+        }
+        NSApp.terminate(nil)
+    }
+
+    private func explainHiddenIcons() {
         let alert = NSAlert()
         alert.messageText = tr("The MenuHover icon will be hidden too")
         alert.informativeText = tr("To reach the settings, open MenuHover again (⌘ Space, type MenuHover, Return).")
         alert.addButton(withTitle: tr("OK"))
         alert.addButton(withTitle: tr("Show on Hover Instead"))
-        if alert.runModal() == .alertSecondButtonReturn { change { $0.icons = .hover } }
+        if present(alert) == .alertSecondButtonReturn { change { $0.icons = .hover } }
     }
 
     private func explainAccess() {
-        NSApp.activate()
+        guard !showingAccessAlert else { return }
+        showingAccessAlert = true
+        defer { showingAccessAlert = false }
         let alert = NSAlert()
         alert.messageText = tr("MenuHover needs permission")
         alert.informativeText = tr("macOS protects the menu bar settings. In System Settings, under Full Disk Access, turn on MenuHover (if it isn't listed, add it with +) and choose Quit & Reopen.")
         alert.addButton(withTitle: tr("Open Settings"))
         alert.addButton(withTitle: tr("Cancel"))
-        if alert.runModal() == .alertFirstButtonReturn {
+        if present(alert) == .alertFirstButtonReturn {
             NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!)
         }
     }

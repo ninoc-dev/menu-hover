@@ -19,3 +19,7 @@
 "macOS protects the menu bar settings. In System Settings, under Full Disk Access, turn on MenuHover (if it isn't listed, add it with +) and choose Quit & Reopen." = "macOS ščiti nastavitve menijske vrstice. V nastavitvah pod »Full Disk Access« vklopi MenuHover (če ga ni na seznamu, ga dodaj s +) in izberi »Quit & Reopen«.";
 "Open Settings" = "Odpri nastavitve";
 "Cancel" = "Prekliči";
+"Move MenuHover to Applications" = "Premakni MenuHover v mapo Applications";
+"MenuHover was opened from Downloads or a temporary folder. Move it to the Applications folder and open it from there so macOS permissions and Open at Login work properly." = "MenuHover je bil odprt iz mape Prenosi (Downloads) ali začasne mape. Premakni ga v mapo Applications in ga odpri od tam, da bodo dovoljenja macOS in zagon ob prijavi delovali pravilno.";
+"Open Applications Folder" = "Odpri mapo Applications";
+"Quit" = "Zapri";
